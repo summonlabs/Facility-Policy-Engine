@@ -21,7 +21,7 @@ inline constexpr std::string_view kProductName = "Facility Policy Engine";
 /// inputs. Decision artifacts carry it so a consumer can detect that a decision
 /// was produced by a different evaluator revision than the one it was written
 /// against.
-inline constexpr std::uint32_t kEvaluatorRevision = 1;
+inline constexpr std::uint32_t kEvaluatorRevision = 2;
 
 /// Revision of the durable store format family. Every persisted record carries
 /// its own format version; this constant identifies the family this build

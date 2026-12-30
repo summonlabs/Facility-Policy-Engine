@@ -1,5 +1,6 @@
 add_library(fpe_test_support STATIC test_support.cpp)
-target_link_libraries(fpe_test_support PUBLIC fpe_core)
+find_package(Threads REQUIRED)
+target_link_libraries(fpe_test_support PUBLIC fpe_core Threads::Threads)
 target_include_directories(fpe_test_support PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 
 add_executable(fpe_tests
@@ -33,3 +34,14 @@ target_compile_definitions(fpe_tests PRIVATE
 # something to mask with a watchdog.
 add_test(NAME fpe.tests COMMAND fpe_tests)
 set_tests_properties(fpe.tests PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+
+# One program for each group of promises the README makes.
+foreach(subject IN ITEMS evaluation store tool)
+    add_executable(test_contract_${subject} contract/contract_main.cpp contract/test_contract_${subject}.cpp)
+    target_link_libraries(test_contract_${subject} PRIVATE fpe_test_support)
+    target_include_directories(test_contract_${subject} PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_compile_definitions(test_contract_${subject} PRIVATE
+        FPE_CLI_EXECUTABLE_PATH="$<TARGET_FILE:fpe_cli>")
+    add_dependencies(test_contract_${subject} fpe_cli)
+    add_test(NAME fpe.contract.${subject} COMMAND test_contract_${subject})
+endforeach()

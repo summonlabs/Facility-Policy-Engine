@@ -148,7 +148,9 @@ value for a non-observed fact is rejected rather than interpreted.
 
 A fact may also carry provenance: an authority identity, that authority's generation, and a
 digest of the evidence. Provenance is all-or-nothing. Every decision artifact lists every
-distinct authority generation that contributed to it.
+distinct authority generation that contributed to it. When the policy declares the authority that
+owns a fact, a claim with the provenance of another authority says nothing about it: every
+operator is unknown, and the explanation names the authority that made the claim.
 
 ### Conditions
 
@@ -215,7 +217,9 @@ canonical bundle:
 
 There is no version range and no "latest". A policy set cannot silently pick up a different
 upstream bundle, because a different bundle has a different digest and the import is refused.
-Import graphs must be acyclic; a cycle is refused with the path named. A bundle may reference
+Import graphs must be acyclic and are bounded in depth; a cycle is refused with the path named. One
+bundle identity has one content in the whole set. The facts an imported bundle requires stay
+required. A bundle may reference
 facts and named predicates declared by its imports, and a conflicting redeclaration across
 bundles is refused rather than resolved by precedence.
 
@@ -389,12 +393,14 @@ refuses to publish.
 Recovery is explicit and never guesses. The operator names exactly one generation;
 ```recover_to``` verifies that record completely, verifies its link to its predecessor, and
 rebuilds the manifest from it under a control epoch strictly newer than every epoch any record
-in the store has ever named — so recovery itself cannot resurrect authority that a previous
+in the store has ever named, and than the epoch of the manifest when that still verifies — so recovery itself cannot resurrect authority that a previous
 incarnation held.
 
 A store whose manifest is missing while generation records are present is not an empty store.
 It fails closed with ```corrupt-manifest```, and the message says to open a writer and recover an
-explicit generation.
+explicit generation. ```store create``` refuses such a directory as well. A manifest that could not be
+read, or that a newer format wrote, is not damaged: the writer reports it instead of offering
+recovery.
 
 ### Rollback protection
 
@@ -406,14 +412,16 @@ that does not increase, or a store identity that changes mid-history are all ref
 A store directory that is rolled back *in its entirety* — manifest, records, and all — is
 internally consistent, and nothing inside it can reveal the rollback. That is what **anchors**
 are for. ```fpe store anchor``` writes a small out-of-band document recording the store identity,
-generation, sequence, and manifest digest, and ```--anchor``` checks a store against it. Without
+generation, sequence, and manifest digest, and ```--anchor``` checks a store against it. Later writers
+and a raised floor leave the anchor of the current generation valid. Without
 an anchor, this subsystem can prove internal consistency and the absence of partial rollback,
 and the documentation says exactly that rather than implying more.
 
 **Compaction and snapshots.** There are none, deliberately. Generations are immutable and
 append-only, so there is no rewrite path that could construct a state the ordinary reader
 would refuse. Growth is bounded by the operator's own publication rate and by the rollback
-floor.
+floor: records below the floor may be removed, and ```store verify``` then ends at the oldest one
+that is left.
 
 ---
 
@@ -732,6 +740,7 @@ target_link_libraries(my_target PRIVATE FacilityPolicyEngine::fpe)
 | ```tests/test_adversarial.cpp``` | Impossible enums, absurd declared sizes, integer boundaries, malformed digests, duplicate identities, hostile input documents, hostile identifiers, deep nesting, non-manifest bytes |
 | ```tests/test_multiprocess.cpp``` | Real writer-lock exclusion, real kernel lock release after an abrupt kill, real concurrent readers during publication, real crash injection during publication |
 | ```tests/test_cli.cpp``` | End-to-end command line behaviour and exit codes, JSON output that parses back into a real artifact, anchors, canonical-form enforcement |
+| ```tests/contract/``` | Three programs, one for each group of promises made here: evaluation, store, and command line tool; ```--case <name>``` runs one case |
 
 Randomised cases print the seed they used, and ```--seed``` reproduces a run exactly. No test
 sets or relies on a timeout: a hanging case is a defect to diagnose, not something to hide
@@ -757,6 +766,9 @@ benchmark harness are all built in both configurations.
 | Release | 108/108 passed |
 | Debug (```/RTC1```, iterator debugging) | 108/108 passed |
 | AddressSanitizer (RelWithDebInfo, ```/fsanitize=address /Zi```) | 108/108 passed, no sanitizer reports |
+
+The 31 cases of ```tests/contract``` pass in the same configurations, and everything also builds and
+passes with MinGW-w64 GCC 14.2 and Clang 19.1 without warnings.
 
 **Sanitizer.** AddressSanitizer is genuinely available on this toolchain, through the Visual
 Studio 2022 **Build Tools** installation, which ships the x64 ```clang_rt.asan``` runtime. The
@@ -858,7 +870,7 @@ These were found during this work, not hypothesised. Each one is fixed in the re
 
 ## Benchmarks
 
-```bench/fpe_bench.cpp``` measures completed operations only. The durable figure includes the
+```bench/bench_main.cpp``` measures completed operations only. The durable figure includes the
 whole durable path — stage, flush, read back and verify, and the atomic replacement — because
 that path is the guarantee. Warm-up runs are excluded. No speedup or before/after claim is
 made, and none can be derived from these numbers.
@@ -918,12 +930,12 @@ Reading these numbers:
 Stated plainly, because a limitation that is not written down is a defect waiting to happen:
 
 - **Only Windows x64 was built, tested, sanitized, installed, benchmarked, and validated.**
-  The toolchain used is MSVC 19.44 from Visual Studio 2022 17.14.
-- **The POSIX file-system backend is provided but was not compiled or executed in this
-  release.** ```src/platform_posix.cpp``` implements the same boundary with ```open```, ```flock```,
-  ```fsync```, and ```rename```, and the library source is otherwise platform-neutral, but no
-  portability claim is made for it here. It has not been compiled, so it has not been proven to
-  compile.
+  The toolchains used are MSVC 19.44 from Visual Studio 2022 17.14, and MinGW-w64 GCC 14.2 and
+  Clang 19.1 for builds and tests.
+- **The POSIX file-system backend is provided but was not executed in this release.**
+  ```src/platform_posix.cpp``` implements the same boundary with ```open```, ```flock```, ```fsync```, and
+  ```rename```. It compiles for Linux with Clang, but nothing was run there, so no portability claim
+  is made for it.
 - **Shared-library builds are not supported by this release.** The CMake package installs a
   static library; the public API passes standard-library types across the boundary and a DLL
   ABI surface has not been validated.

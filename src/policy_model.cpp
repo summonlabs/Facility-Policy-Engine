@@ -15,11 +15,6 @@ Status schema_error(std::string_view path, std::string message) {
   return Status::failure(ErrorCode::PolicySchema, std::string(path) + ": " + std::move(message));
 }
 
-Status duplicate_error(std::string_view what, std::string_view name) {
-  return Status::failure(ErrorCode::DuplicateIdentity,
-                         "duplicate " + std::string(what) + " '" + std::string(name) + "'");
-}
-
 Status validate_operand_value(FactType fact_type, const JsonValue& operand, std::string_view path,
                               const Limits& limits) {
   switch (fact_type) {

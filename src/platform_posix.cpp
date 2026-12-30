@@ -9,6 +9,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
@@ -32,7 +33,9 @@ Status errno_status(ErrorCode code, std::string_view what) {
 ErrorCode map_errno(int error) noexcept {
   switch (error) {
     case EWOULDBLOCK:
+#if EAGAIN != EWOULDBLOCK
     case EAGAIN:
+#endif
       return ErrorCode::LockHeld;
     case EACCES:
     case EPERM:
@@ -233,8 +236,14 @@ Status list_directory(const std::filesystem::path& path, std::vector<std::string
     return Status::failure(ErrorCode::IoFailure,
                            "listing '" + path_text(path) + "' failed: " + error.message());
   }
-  for (const auto& entry : iterator) {
-    names.push_back(entry.path().filename().string());
+  for (const std::filesystem::directory_iterator end; iterator != end;) {
+    const auto& entry = *iterator;
+    names.push_back(path_text(entry.path().filename()));
+    iterator.increment(error);
+    if (error) {
+      return Status::failure(ErrorCode::IoFailure,
+                             "listing '" + path_text(path) + "' failed: " + error.message());
+    }
   }
   std::sort(names.begin(), names.end());
   return Status::success();
@@ -272,7 +281,7 @@ Status validate_path(const std::filesystem::path& path, std::size_t max_utf8_byt
     }
   }
   for (const auto& component : path) {
-    const std::string text = component.string();
+    const std::string text = path_text(component);
     if (text.empty()) {
       continue;
     }
@@ -287,8 +296,8 @@ Status validate_path(const std::filesystem::path& path, std::size_t max_utf8_byt
 std::string path_text(const std::filesystem::path& path) { return path.string(); }
 
 std::filesystem::path temporary_sibling(const std::filesystem::path& target, std::string_view tag) {
-  static std::uint64_t counter = 0;
-  counter += 1;
+  static std::atomic<std::uint64_t> sequence{0};
+  const std::uint64_t counter = sequence.fetch_add(1) + 1;
   std::filesystem::path candidate = target;
   candidate += ".tmp-";
   candidate += std::string(tag);

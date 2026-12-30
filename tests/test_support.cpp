@@ -129,7 +129,14 @@ TempDirectory& TempDirectory::operator=(TempDirectory&& other) noexcept {
 
 Result<TempDirectory> TempDirectory::create(std::string_view tag) {
   const std::uint64_t counter = g_temp_counter.fetch_add(1);
-  std::filesystem::path directory = temp_root() / (std::string(tag) + "-" + std::to_string(counter));
+  // Two runs at the same time must not share a directory.
+#ifdef _WIN32
+  const std::string process = std::to_string(::GetCurrentProcessId());
+#else
+  const std::string process = std::to_string(static_cast<long long>(::getpid()));
+#endif
+  std::filesystem::path directory =
+      temp_root() / (std::string(tag) + "-" + process + "-" + std::to_string(counter));
   std::error_code error;
   std::filesystem::remove_all(directory, error);
   std::filesystem::create_directories(directory, error);

@@ -21,9 +21,6 @@ using fpe::Status;
 
 namespace {
 
-constexpr std::string_view kGoodPolicy =
-    R"json({"schema":1,"bundle":"adv.bundle","revision":1,"facts":[{"key":"f.n","type":"integer"}],"rules":[{"id":"r.a","priority":1,"effect":"refuse","when":{"test":{"fact":"f.n","op":"equals","operands":[1]}},"reason":"adv.refuse"}]})json";
-
 std::string bundle_text(std::string_view body) {
   return "{\"schema\":1,\"bundle\":\"adv.bundle\",\"revision\":1," + std::string(body) + "}";
 }

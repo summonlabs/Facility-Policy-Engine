@@ -120,7 +120,7 @@ class Parser {
                              "unexpected content after the top-level value at byte offset " +
                                  std::to_string(position_));
     }
-    return std::move(value).value();
+    return value;
   }
 
  private:
@@ -169,11 +169,20 @@ class Parser {
         return JsonValue::string(std::move(text).value());
       }
       case 't':
-        return parse_literal("true", JsonValue::boolean(true));
+        if (auto literal = parse_literal("true"); !literal.ok()) {
+          return literal;
+        }
+        return JsonValue::boolean(true);
       case 'f':
-        return parse_literal("false", JsonValue::boolean(false));
+        if (auto literal = parse_literal("false"); !literal.ok()) {
+          return literal;
+        }
+        return JsonValue::boolean(false);
       case 'n':
-        return parse_literal("null", JsonValue::null());
+        if (auto literal = parse_literal("null"); !literal.ok()) {
+          return literal;
+        }
+        return JsonValue::null();
       default:
         break;
     }
@@ -183,12 +192,12 @@ class Parser {
     return fail("unexpected character");
   }
 
-  Result<JsonValue> parse_literal(std::string_view literal, JsonValue value) {
+  Status parse_literal(std::string_view literal) {
     if (text_.compare(position_, literal.size(), literal) != 0) {
       return fail("invalid literal");
     }
     position_ += literal.size();
-    return value;
+    return Status::success();
   }
 
   Result<JsonValue> parse_object(std::size_t depth) {

@@ -389,10 +389,48 @@ Status decode_record(const std::vector<std::byte>& bytes, DecodedRecord& out) {
   return Status::success();
 }
 
-Status read_and_decode_record(const std::filesystem::path& path, const Limits& limits, DecodedRecord& out) {
-  const std::uint64_t bound =
-      static_cast<std::uint64_t>(StoreFormat::kRecordHeaderBytes) + limits.max_record_payload_bytes + 1;
+/// True for a failure to read, which says nothing about what the file holds.
+bool is_read_failure(const Status& status) noexcept {
+  return status.code() >= ErrorCode::IoFailure && status.code() < ErrorCode::BadMagic;
+}
+
+/// True when the bytes are an intact header of a format this build does not
+/// know, rather than a damaged one: manifest and record keep the version and
+/// the header checksum at the same place.
+bool is_newer_format(const std::filesystem::path& path, std::uint64_t bound) {
   auto bytes = platform::read_file(path, bound);
+  return bytes.has_value() && bytes.value().size() >= kRecordHeaderCrcOffset + 4 &&
+         get_u32(bytes.value().data() + kRecordVersionOffset) > StoreFormat::kRecordVersion &&
+         verify_header_checksum(bytes.value(), kRecordHeaderCrcOffset, kRecordHeaderCrcOffset, "header").ok();
+}
+
+std::uint64_t record_bound(const Limits& limits) {
+  return static_cast<std::uint64_t>(StoreFormat::kRecordHeaderBytes) + limits.max_record_payload_bytes + 1;
+}
+
+bool is_record_name(std::string_view name) {
+  if (name.size() != 16 + StoreFormat::kGenerationSuffix.size() ||
+      name.substr(16) != StoreFormat::kGenerationSuffix) {
+    return false;
+  }
+  return name.substr(0, 16).find_first_not_of("0123456789abcdef") == std::string_view::npos;
+}
+
+/// Whether published generations are present, with or without a manifest.
+Result<bool> holds_records(const std::filesystem::path& root) {
+  const std::filesystem::path directory = generation_directory(root);
+  if (!platform::file_exists(directory)) {
+    return false;
+  }
+  std::vector<std::string> names;
+  if (auto listed = platform::list_directory(directory, names); !listed.ok()) {
+    return listed;
+  }
+  return std::any_of(names.begin(), names.end(), [](const std::string& name) { return is_record_name(name); });
+}
+
+Status read_and_decode_record(const std::filesystem::path& path, const Limits& limits, DecodedRecord& out) {
+  auto bytes = platform::read_file(path, record_bound(limits));
   if (!bytes) {
     return bytes.status();
   }
@@ -536,8 +574,12 @@ Status load_current_record(const std::filesystem::path& root, const StoreHead& h
 /// Used only by recovery: the rebuilt manifest must publish a control epoch
 /// strictly newer than every epoch that has ever been durable, so that no
 /// decision produced before the recovery can be mistaken for a current one.
-Status highest_published_epoch(const std::filesystem::path& root, const Limits& limits, std::uint64_t& out) {
-  out = 0;
+/// \p known is the epoch of a verified manifest, or zero when there is none. A
+/// writer that opens the store advances it without publishing a record, so it
+/// may be above every record. With it, a damaged record holds up nothing.
+Status highest_published_epoch(const std::filesystem::path& root, const Limits& limits, std::uint64_t known,
+                               std::uint64_t& out) {
+  out = known;
   const std::filesystem::path directory = generation_directory(root);
   if (!platform::file_exists(directory)) {
     return Status::success();
@@ -548,9 +590,7 @@ Status highest_published_epoch(const std::filesystem::path& root, const Limits& 
   }
   std::size_t considered = 0;
   for (const std::string& name : names) {
-    if (name.size() <= StoreFormat::kGenerationSuffix.size() ||
-        name.compare(name.size() - StoreFormat::kGenerationSuffix.size(), StoreFormat::kGenerationSuffix.size(),
-                     StoreFormat::kGenerationSuffix) != 0) {
+    if (!is_record_name(name)) {
       continue;
     }
     considered += 1;
@@ -559,12 +599,23 @@ Status highest_published_epoch(const std::filesystem::path& root, const Limits& 
                              "the store holds more generation records than the configured listing bound of " +
                                  std::to_string(limits.max_store_listing));
     }
+    auto bytes = platform::read_file(directory / std::filesystem::path(name), record_bound(limits));
+    if (!bytes) {
+      if (known != 0) {
+        continue;
+      }
+      return bytes.status();
+    }
     DecodedRecord record;
-    if (auto status = read_and_decode_record(directory / std::filesystem::path(name), limits, record);
-        !status.ok()) {
+    if (auto status = decode_record(bytes.value(), record); status.ok()) {
+      out = std::max(out, record.info.control_epoch.raw());
+    } else if (bytes.value().size() >= StoreFormat::kRecordHeaderBytes &&
+               verify_header_checksum(bytes.value(), kRecordHeaderCrcOffset, kRecordHeaderCrcOffset, "header").ok()) {
+      // The damage is behind the header, which names the epoch.
+      out = std::max(out, get_u64(bytes.value().data() + kRecordEpochOffset));
+    } else if (known == 0) {
       return status;
     }
-    out = std::max(out, record.info.control_epoch.raw());
   }
   return Status::success();
 }
@@ -832,6 +883,12 @@ Status StoreReader::verify_history(std::uint32_t max_records, std::vector<Genera
   Digest256 expected_predecessor = record.info.prev_record_digest;
   while (cursor.raw() > 1 && history.size() < max_records) {
     const Generation previous = Generation::from_raw(cursor.raw() - 1);
+    if (previous < state_->head.floor_generation &&
+        !platform::file_exists(generation_path(state_->root, previous))) {
+      // Below the rollback floor a record can never become current again, so
+      // the operator may remove it.
+      return Status::success();
+    }
     DecodedRecord earlier;
     if (auto status = read_and_decode_record(generation_path(state_->root, previous), state_->limits, earlier);
         !status.ok()) {
@@ -886,6 +943,46 @@ struct StoreWriterState {
 
 namespace {
 
+/// Writes \p next as the manifest and adopts it. A replacement whose
+/// confirmation failed may still have taken effect, so after a failure the
+/// writer goes on from what the store says.
+Status commit_manifest(StoreWriterState& state, StoreHead next) {
+  Status published = write_manifest_file(state.root, next);
+  if (published.ok()) {
+    state.head = next;
+    return published;
+  }
+  StoreHead durable;
+  if (!state.recovery_required && load_manifest(state.root, durable).ok()) {
+    state.head = durable;
+  }
+  return published;
+}
+
+/// Removes what a writer that died left behind. The writer lock is held, so no
+/// other writer is staging anything.
+void clear_abandoned_staging(const std::filesystem::path& root) {
+  const auto clear = [](const std::filesystem::path& directory, const auto& is_abandoned) {
+    std::vector<std::string> names;
+    if (!platform::list_directory(directory, names).ok()) {
+      return;
+    }
+    for (const std::string& name : names) {
+      if (is_abandoned(std::string_view(name))) {
+        (void)platform::remove_file(directory / std::filesystem::path(name));
+      }
+    }
+  };
+  clear(root, [](std::string_view name) {
+    return name.starts_with(std::string(StoreFormat::kManifestName) + ".tmp-manifest-");
+  });
+  clear(generation_directory(root), [](std::string_view name) {
+    constexpr std::size_t kNameBytes = 16 + StoreFormat::kGenerationSuffix.size();
+    return name.size() > kNameBytes && is_record_name(name.substr(0, kNameBytes)) &&
+           name.substr(kNameBytes).starts_with(".tmp-generation-");
+  });
+}
+
 Status recovery_required_status(const StoreWriterState& state) {
   Status status = Status::failure(ErrorCode::CorruptManifest,
                                   "the store manifest is unusable, so no new generation may be published "
@@ -921,7 +1018,7 @@ void StoreWriter::close() noexcept {
 }
 
 Result<Generation> StoreWriter::publish(const CanonicalBundle& bundle) {
-  if (state_ == nullptr) {
+  if (!is_open()) {
     return Status::failure(ErrorCode::InvalidState, "the store writer is not open");
   }
   if (state_->recovery_required) {
@@ -950,6 +1047,16 @@ Result<Generation> StoreWriter::publish(const CanonicalBundle& bundle) {
                                std::to_string(state_->limits.max_record_payload_bytes));
   }
 
+  // Only what a reader accepts is published: the whole set has bounds of its
+  // own, which no single bundle breaks.
+  auto document = parse_json(payload, state_->limits);
+  if (!document) {
+    return document.status();
+  }
+  if (auto resolved = policy_set_from_json(document.value(), state_->limits, bundle.digest()); !resolved) {
+    return resolved.status();
+  }
+  clear_abandoned_staging(state_->root);
   Digest256 record_digest;
   const std::vector<std::byte> bytes =
       encode_record(state_->head.store_id, next_generation.value(), next_sequence.value(),
@@ -967,15 +1074,14 @@ Result<Generation> StoreWriter::publish(const CanonicalBundle& bundle) {
   next_head.sequence = next_sequence.value();
   next_head.record_digest = record_digest;
   next_head.bundle_digest = bundle.digest();
-  if (auto published = write_manifest_file(state_->root, next_head); !published.ok()) {
+  if (auto published = commit_manifest(*state_, next_head); !published.ok()) {
     return published;
   }
-  state_->head = next_head;
   return next_generation.value();
 }
 
 Status StoreWriter::raise_floor(Generation floor) {
-  if (state_ == nullptr) {
+  if (!is_open()) {
     return Status::failure(ErrorCode::InvalidState, "the store writer is not open");
   }
   if (state_->recovery_required) {
@@ -995,15 +1101,11 @@ Status StoreWriter::raise_floor(Generation floor) {
   }
   StoreHead next_head = state_->head;
   next_head.floor_generation = floor;
-  if (auto published = write_manifest_file(state_->root, next_head); !published.ok()) {
-    return published;
-  }
-  state_->head = next_head;
-  return Status::success();
+  return commit_manifest(*state_, next_head);
 }
 
 Status StoreWriter::recover_to(Generation generation) {
-  if (state_ == nullptr) {
+  if (!is_open()) {
     return Status::failure(ErrorCode::InvalidState, "the store writer is not open");
   }
   if (generation.is_zero()) {
@@ -1020,6 +1122,12 @@ Status StoreWriter::recover_to(Generation generation) {
     return Status::failure(ErrorCode::CorruptManifest,
                            "the record for generation " + std::to_string(generation.raw()) +
                                " names generation " + std::to_string(record.info.generation.raw()));
+  }
+  if (!state_->head.store_id.is_zero() && !(record.info.store_id == state_->head.store_id)) {
+    return Status::failure(ErrorCode::CorruptManifest,
+                           "the record for generation " + std::to_string(generation.raw()) + " belongs to store " +
+                               record.info.store_id.to_hex() + " but this store is " +
+                               state_->head.store_id.to_hex());
   }
   if (record.payload.empty()) {
     return Status::failure(ErrorCode::CorruptManifest,
@@ -1038,6 +1146,13 @@ Status StoreWriter::recover_to(Generation generation) {
         !status.ok()) {
       return status;
     }
+    if (!(earlier.info.store_id == record.info.store_id)) {
+      return Status::failure(ErrorCode::CorruptManifest,
+                             "generation " + std::to_string(previous.raw()) + " belongs to store " +
+                                 earlier.info.store_id.to_hex() + " but generation " +
+                                 std::to_string(generation.raw()) + " belongs to store " +
+                                 record.info.store_id.to_hex());
+    }
     if (!(earlier.info.record_digest == record.info.prev_record_digest)) {
       return Status::failure(ErrorCode::DigestMismatch,
                              "generation " + std::to_string(generation.raw()) + " links to record digest " +
@@ -1054,7 +1169,9 @@ Status StoreWriter::recover_to(Generation generation) {
   }
 
   std::uint64_t highest_epoch = 0;
-  if (auto status = highest_published_epoch(state_->root, state_->limits, highest_epoch); !status.ok()) {
+  const std::uint64_t known_epoch = state_->head.store_id.is_zero() ? 0 : state_->head.control_epoch.raw();
+  if (auto status = highest_published_epoch(state_->root, state_->limits, known_epoch, highest_epoch);
+      !status.ok()) {
     return status;
   }
   if (state_->head.store_id.is_zero() && highest_epoch == 0) {
@@ -1079,16 +1196,38 @@ Status StoreWriter::recover_to(Generation generation) {
   }
   recovered.record_digest = record.info.record_digest;
   recovered.bundle_digest = record.info.bundle_digest;
-  if (auto published = write_manifest_file(state_->root, recovered); !published.ok()) {
+  if (auto published = commit_manifest(*state_, recovered); !published.ok()) {
     return published;
   }
-  state_->head = recovered;
   state_->recovery_required = false;
   state_->manifest_failure = Status::success();
   return Status::success();
 }
 
 // ---- Opening a store -------------------------------------------------------
+
+namespace {
+
+/// Refuses a directory that holds a store, also one whose manifest is gone.
+Status require_no_store(const std::filesystem::path& root) {
+  if (platform::file_exists(manifest_path(root))) {
+    return Status::failure(ErrorCode::StoreNotEmpty,
+                           "a policy store already exists at '" + platform::path_text(root) + "'");
+  }
+  auto records = holds_records(root);
+  if (!records) {
+    return records.status();
+  }
+  if (records.value()) {
+    return Status::failure(ErrorCode::StoreNotEmpty,
+                           "the directory '" + platform::path_text(root) +
+                               "' holds generation records but no manifest; open a writer and recover an "
+                               "explicit generation instead");
+  }
+  return Status::success();
+}
+
+}  // namespace
 
 Result<StoreHead> create_store(const std::filesystem::path& root, const Limits& limits) {
   if (auto limits_failure = validate_limits(limits); !limits_failure.ok()) {
@@ -1097,9 +1236,8 @@ Result<StoreHead> create_store(const std::filesystem::path& root, const Limits& 
   if (auto path_status = platform::validate_path(root, StoreFormat::kMaxPathBytes); !path_status.ok()) {
     return path_status;
   }
-  if (platform::file_exists(manifest_path(root))) {
-    return Status::failure(ErrorCode::StoreNotEmpty,
-                           "a policy store already exists at '" + platform::path_text(root) + "'");
+  if (auto vacant = require_no_store(root); !vacant.ok()) {
+    return vacant;
   }
   if (auto created = platform::ensure_directory(root); !created.ok()) {
     return created;
@@ -1112,9 +1250,8 @@ Result<StoreHead> create_store(const std::filesystem::path& root, const Limits& 
     return lock.status();
   }
   // Re-check under the lock: two concurrent creators must not both succeed.
-  if (platform::file_exists(manifest_path(root))) {
-    return Status::failure(ErrorCode::StoreNotEmpty,
-                           "a policy store already exists at '" + platform::path_text(root) + "'");
+  if (auto vacant = require_no_store(root); !vacant.ok()) {
+    return vacant;
   }
 
   auto random = platform::random_bytes(StoreFormat::kStoreIdBytes);
@@ -1153,15 +1290,12 @@ Result<StoreReader> open_reader(const std::filesystem::path& root, const Limits&
   if (!platform::file_exists(manifest_path(root))) {
     // A store whose manifest is gone is not an empty store: refusing here is
     // what stops a reader from silently starting over.
-    std::vector<std::string> names;
-    if (platform::file_exists(generation_directory(root))) {
-      if (auto listed = platform::list_directory(generation_directory(root), names);
-          listed.ok() && !names.empty()) {
-        return Status::failure(ErrorCode::CorruptManifest,
-                               "the directory '" + platform::path_text(root) +
-                                   "' holds generation records but no manifest; open a writer and recover "
-                                   "an explicit generation instead");
-      }
+    auto records = holds_records(root);
+    if (records.has_value() && records.value()) {
+      return Status::failure(ErrorCode::CorruptManifest,
+                             "the directory '" + platform::path_text(root) +
+                                 "' holds generation records but no manifest; open a writer and recover "
+                                 "an explicit generation instead");
     }
     return Status::failure(ErrorCode::NotFound, "no policy store manifest at '" +
                                                     platform::path_text(manifest_path(root)) + "'");
@@ -1187,6 +1321,18 @@ Result<StoreWriter> open_writer(const std::filesystem::path& root, const Limits&
     return Status::failure(ErrorCode::NotFound,
                            "there is no policy store directory at '" + platform::path_text(root) + "'");
   }
+  if (!platform::file_exists(manifest_path(root))) {
+    // Without a manifest only the records can tell a store from a directory
+    // that was never one; the latter stays as it is.
+    auto records = holds_records(root);
+    if (!records) {
+      return records.status();
+    }
+    if (!records.value()) {
+      return Status::failure(ErrorCode::NotFound,
+                             "there is no policy store at '" + platform::path_text(root) + "'");
+    }
+  }
   auto lock = platform::acquire_writer_lock(lock_path(root));
   if (!lock) {
     return lock.status();
@@ -1200,6 +1346,12 @@ Result<StoreWriter> open_writer(const std::filesystem::path& root, const Limits&
   StoreHead head;
   auto loaded = load_manifest(root, head);
   if (!loaded.ok()) {
+    // Recovery replaces a manifest that is damaged or gone. One that could not
+    // be read, or that a newer release wrote, is neither.
+    if (is_read_failure(loaded) || (loaded.code() == ErrorCode::UnsupportedVersion &&
+                                    is_newer_format(manifest_path(root), StoreFormat::kManifestBytes + 4096))) {
+      return loaded;
+    }
     writer.state_->recovery_required = true;
     writer.state_->manifest_failure = loaded;
     return writer;
@@ -1207,6 +1359,11 @@ Result<StoreWriter> open_writer(const std::filesystem::path& root, const Limits&
   if (!head.generation.is_zero()) {
     DecodedRecord record;
     if (auto verified = load_current_record(root, head, limits, record); !verified.ok()) {
+      if (is_read_failure(verified) ||
+          (verified.code() == ErrorCode::UnsupportedVersion &&
+           is_newer_format(generation_path(root, head.generation), record_bound(limits)))) {
+        return verified;
+      }
       writer.state_->recovery_required = true;
       writer.state_->manifest_failure = verified;
       writer.state_->head = head;
@@ -1403,6 +1560,36 @@ Status write_anchor(const std::filesystem::path& path, const StoreAnchor& anchor
   return write_file_atomically(path, bytes, "anchor");
 }
 
+namespace {
+
+/// Whether the anchored manifest is one this generation had before: a writer
+/// that opens the store advances the epoch, and the operator may raise the
+/// floor, while everything else in the manifest stays the same.
+bool is_earlier_incarnation(const StoreHead& head, const Digest256& anchored) {
+  // Far more than the writers of one generation; beyond it nothing is claimed.
+  constexpr std::uint64_t kMaxCandidates = 1u << 20;
+  std::uint64_t candidates = 0;
+  StoreHead candidate = head;
+  for (std::uint64_t epoch = head.control_epoch.raw(); epoch > 0; --epoch) {
+    candidate.control_epoch = Epoch::from_raw(epoch);
+    for (std::uint64_t floor = head.floor_generation.raw() + 1; floor > 0; --floor) {
+      candidate.floor_generation = Generation::from_raw(floor - 1);
+      Digest256 digest;
+      (void)encode_manifest(candidate, digest);
+      if (digest == anchored) {
+        return true;
+      }
+      candidates += 1;
+      if (candidates >= kMaxCandidates) {
+        return false;
+      }
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
 Status check_anchor(const StoreReader& reader, const StoreAnchor& anchor) {
   if (reader.state_ == nullptr) {
     return Status::failure(ErrorCode::InvalidState, "the store reader is not open");
@@ -1425,7 +1612,8 @@ Status check_anchor(const StoreReader& reader, const StoreAnchor& anchor) {
                                std::to_string(anchor.sequence.raw()) + " but this store reports sequence " +
                                std::to_string(head.sequence.raw()));
   }
-  if (head.generation == anchor.generation && !(head.manifest_digest == anchor.manifest_digest)) {
+  if (head.generation == anchor.generation && !(head.manifest_digest == anchor.manifest_digest) &&
+      !is_earlier_incarnation(head, anchor.manifest_digest)) {
     return Status::failure(ErrorCode::DigestBindingMismatch,
                            "generation " + std::to_string(head.generation.raw()) +
                                " has manifest digest " + head.manifest_digest.to_hex() +

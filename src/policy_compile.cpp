@@ -38,6 +38,19 @@ Status sort_unique(std::vector<T>& items, Projection project, std::string_view w
   return Status::success();
 }
 
+/// Levels of imports below \p root; zero for a bundle that imports nothing.
+std::uint32_t import_depth(const CanonicalBundle& root) {
+  std::map<const CanonicalBundle*, std::uint32_t> depths;
+  for (const CanonicalBundle* node : policy_set_closure(root)) {
+    std::uint32_t depth = 0;
+    for (const auto& imported : node->imports()) {
+      depth = std::max(depth, depths[imported.get()] + 1u);
+    }
+    depths[node] = depth;
+  }
+  return depths[&root];
+}
+
 std::string cycle_text(const std::vector<PredicateId>& cycle) {
   std::string out;
   for (std::size_t i = 0; i < cycle.size(); ++i) {
@@ -150,6 +163,19 @@ Result<CanonicalBundle> canonicalize_bundle(Bundle document,
     }
   }
 
+  // One identity names one content in the whole set. Predicates and facts are
+  // looked up by name, so two contents under one identity would be mixed.
+  std::map<BundleId, Digest256> contents;
+  for (const auto& imported : imports) {
+    for (const CanonicalBundle* node : policy_set_closure(*imported)) {
+      const auto inserted = contents.emplace(node->id(), node->digest());
+      if (node->id() == document.id || !(inserted.first->second == node->digest())) {
+        return Status::failure(ErrorCode::ImportConflict,
+                               "the imports of bundle '" + document.id.str() + "' bring in bundle '" +
+                                   node->id().str() + "' with more than one content");
+      }
+    }
+  }
   for (const auto& rule : document.rules) {
     for (const auto& key : rule.prerequisites) {
       if (closure.facts.find(key) == closure.facts.end()) {
@@ -324,6 +350,10 @@ Result<std::shared_ptr<const CanonicalBundle>> BundleCompiler::compile_inner(con
       return Status::failure(ErrorCode::CycleDetected, "policy bundle import cycle: " + path);
     }
   }
+  if (stack.size() > HardCaps::kImports) {
+    return Status::failure(ErrorCode::LimitExceeded, "the import graph nests deeper than " +
+                                                         std::to_string(HardCaps::kImports) + " levels");
+  }
   const auto document = documents_.find(id);
   if (document == documents_.end()) {
     return Status::failure(ErrorCode::NotFound, "no policy document was supplied for bundle '" + id.str() + "'");
@@ -362,6 +392,9 @@ Result<std::shared_ptr<const CanonicalBundle>> BundleCompiler::compile_inner(con
   auto canonical = canonicalize_bundle(source, imports, limits_);
   if (!canonical) {
     return canonical.status();
+  }
+  if (const std::uint32_t depth = import_depth(canonical.value()); depth > limits_.max_import_depth) {
+    return limit_error("import depth of bundle '" + id.str() + "'", depth, limits_.max_import_depth);
   }
   auto stored = std::make_shared<const CanonicalBundle>(std::move(canonical).value());
   compiled_.emplace(id, stored);

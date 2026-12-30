@@ -29,7 +29,7 @@ namespace fpe {
 ///   9xx  evaluation, decision, fencing
 ///
 /// A caller that must merge failures from independent stages uses
-/// ef Status::prefer, which implements exactly this ordering.
+/// \ref Status::prefer, which implements exactly this ordering.
 enum class ErrorCode : std::uint32_t {
   Ok = 0,
 
@@ -130,7 +130,7 @@ constexpr bool error_precedes(ErrorCode a, ErrorCode b) noexcept {
 /// plus any secondary failures retained for diagnosis.
 ///
 /// A Status is never silently discarded. Merging two failures through
-/// ef prefer keeps the loser as secondary evidence, so a refusal always
+/// \ref prefer keeps the loser as secondary evidence, so a refusal always
 /// remains attributable to every condition that contributed to it.
 class Status {
  public:

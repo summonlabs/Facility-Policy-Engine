@@ -57,6 +57,7 @@ struct FactView {
   FactState state = FactState::Missing;
   Freshness freshness = Freshness::NotObserved;
   bool type_conflict = false;
+  bool authority_conflict = false;
   const Fact* fact = nullptr;
 };
 
@@ -77,6 +78,14 @@ class Evaluator {
       for (const auto& predicate : node->bundle().predicates) {
         predicate_bodies_.emplace(predicate.id, &predicate.body);
       }
+      for (const auto& declaration : node->bundle().facts) {
+        if (declaration.authority.is_set()) {
+          owners_[declaration.key].insert(declaration.authority);
+        }
+        if (declaration.required) {
+          required_.insert(declaration.key);
+        }
+      }
     }
   }
 
@@ -89,17 +98,12 @@ class Evaluator {
     }
     // Requirements are computed before composition, because an unresolved
     // requirement is what stops the evaluation from granting permission.
-    for (const auto& declaration : source.facts) {
-      if (!declaration.required) {
-        continue;
-      }
-      const FactView view = view_for(declaration.key);
-      if (!(view.supplied && view.state == FactState::Observed && view.freshness == Freshness::Fresh &&
-            !view.type_conflict)) {
-        artifact.unresolved_requirements.push_back(declaration.key);
+    // An imported bundle keeps its requirements when another bundle uses it.
+    for (const auto& key : required_) {
+      if (!is_usable(view_for(key))) {
+        artifact.unresolved_requirements.push_back(key);
       }
     }
-    std::sort(artifact.unresolved_requirements.begin(), artifact.unresolved_requirements.end());
     compose(source, artifact);
     if (options_.include_explanation) {
       explain(source, artifact);
@@ -121,6 +125,7 @@ class Evaluator {
       appraisal.state = view.state;
       appraisal.freshness = view.freshness;
       appraisal.type_conflict = view.type_conflict;
+      appraisal.authority_conflict = view.authority_conflict;
       appraisal.cause = cause_for(view);
       out.push_back(std::move(appraisal));
     }
@@ -168,6 +173,9 @@ class Evaluator {
           fact->value.type() != view.declared_type) {
         view.type_conflict = true;
       }
+      const auto owners = owners_.find(key);
+      view.authority_conflict = fact->authority.is_set() && owners != owners_.end() &&
+                                owners->second.find(fact->authority) == owners->second.end();
     }
     const auto inserted = view_cache_.emplace(key, std::move(view));
     return inserted.first->second;
@@ -179,6 +187,9 @@ class Evaluator {
     }
     if (view.type_conflict) {
       return AppraisalCause::PrerequisiteTypeConflict;
+    }
+    if (view.authority_conflict) {
+      return AppraisalCause::PrerequisiteUnknown;
     }
     switch (view.state) {
       case FactState::Missing:
@@ -204,13 +215,18 @@ class Evaluator {
 
   /// True when the fact is usable as a current observation for this evaluation.
   static bool is_usable(const FactView& view) {
-    return view.supplied && !view.type_conflict && view.state == FactState::Observed &&
-           view.freshness == Freshness::Fresh;
+    return view.supplied && !view.type_conflict && !view.authority_conflict &&
+           view.state == FactState::Observed && view.freshness == Freshness::Fresh;
   }
 
   ConditionOutcome evaluate_condition(const Condition& condition, std::uint32_t depth) {
     ConditionOutcome outcome;
     if (depth > options_.limits.max_condition_depth) {
+      if (overflow_.ok()) {
+        overflow_ = Status::failure(ErrorCode::EvaluationLimitReached,
+                                    "a condition nests deeper than the configured bound of " +
+                                        std::to_string(options_.limits.max_condition_depth) + " levels");
+      }
       return outcome;
     }
     if (!consume(1)) {
@@ -264,25 +280,54 @@ class Evaluator {
         if (cached != predicate_cache_.end()) {
           return cached->second;
         }
-        const auto found = predicate_bodies_.find(condition.named);
-        if (found == predicate_bodies_.end()) {
-          // Canonicalization resolved every named reference, so this cannot
-          // happen for a compiled bundle. Failing closed keeps a programming
-          // error from turning into a grant.
+        if (visiting_.find(condition.named) != visiting_.end()) {
           return outcome;
         }
-        if (!visiting_.insert(condition.named).second) {
-          return outcome;
-        }
-        const ConditionOutcome body_outcome = evaluate_condition(*found->second, depth + 1);
-        visiting_.erase(condition.named);
-        predicate_cache_.emplace(condition.named, body_outcome);
-        return body_outcome;
+        return predicate_outcome(condition.named);
       }
       case ConditionKind::Test:
         return evaluate_test(condition);
     }
     return outcome;
+  }
+
+  /// Evaluates a named predicate after every predicate it refers to, each one
+  /// at its own depth: a chain of predicates neither nests nor counts against
+  /// the depth bound of one condition.
+  ConditionOutcome predicate_outcome(const PredicateId& id) {
+    std::vector<PredicateId> pending{id};
+    while (!pending.empty()) {
+      const PredicateId current = pending.back();
+      if (predicate_cache_.find(current) != predicate_cache_.end()) {
+        pending.pop_back();
+        continue;
+      }
+      const auto found = predicate_bodies_.find(current);
+      if (found == predicate_bodies_.end()) {
+        // Canonicalization resolved every named reference, so this cannot
+        // happen for a compiled bundle. Failing closed keeps a programming
+        // error from turning into a grant.
+        predicate_cache_.emplace(current, ConditionOutcome{});
+        continue;
+      }
+      if (visiting_.insert(current).second) {
+        std::set<PredicateId> referenced;
+        collect_condition_predicates(*found->second, referenced);
+        const std::size_t before = pending.size();
+        for (const auto& next : referenced) {
+          if (predicate_cache_.find(next) == predicate_cache_.end() && visiting_.find(next) == visiting_.end()) {
+            pending.push_back(next);
+          }
+        }
+        if (pending.size() != before) {
+          continue;
+        }
+      }
+      ConditionOutcome body = evaluate_condition(*found->second, 1);
+      visiting_.erase(current);
+      predicate_cache_.emplace(current, std::move(body));
+    }
+    return predicate_cache_.find(id)->second;
   }
 
   ConditionOutcome evaluate_test(const Condition& condition) {
@@ -303,16 +348,18 @@ class Evaluator {
       return outcome;
     };
 
+    // A claim of another type, or by somebody else than the owner, says
+    // nothing about the fact, not even that it is absent.
+    if (view.type_conflict || view.authority_conflict) {
+      return unknown();
+    }
     switch (condition.op) {
       case PredicateOp::Exists: {
-        if (!view.supplied) {
+        if (!view.supplied || view.state == FactState::Unknown) {
           return unknown();
         }
         if (view.state != FactState::Observed) {
-          return constant(view.state == FactState::Unknown ? Truth::Unknown : Truth::False);
-        }
-        if (view.state == FactState::Unknown) {
-          return unknown();
+          return constant(Truth::False);
         }
         break;
       }
@@ -348,9 +395,6 @@ class Evaluator {
     }
 
     // Exists / NotExists reached here with an observed fact: freshness decides.
-    if (view.type_conflict) {
-      return unknown();
-    }
     if (view.freshness == Freshness::Undeterminable) {
       return unknown();
     }
@@ -572,21 +616,21 @@ class Evaluator {
             record.disposition = RuleDisposition::Undecided;
             record.cause = cause;
             record.detail = Text::parse("a declared prerequisite is not a fresh observation",
-                                        options_.limits.max_text_bytes, true)
+                                        HardCaps::kTextBytes, true)
                                 .value();
             break;
           case UnknownPolicy::Refuse:
             record.disposition = RuleDisposition::RefusedByUnknown;
             record.cause = AppraisalCause::RefusedByUnknownPolicy;
             record.detail = Text::parse("refused because a declared prerequisite is not a fresh observation",
-                                        options_.limits.max_text_bytes, true)
+                                        HardCaps::kTextBytes, true)
                                 .value();
             break;
           case UnknownPolicy::Skip:
             record.disposition = RuleDisposition::Skipped;
             record.cause = AppraisalCause::SkippedByUnknownPolicy;
             record.detail = Text::parse("skipped because a declared prerequisite is not a fresh observation",
-                                        options_.limits.max_text_bytes, true)
+                                        HardCaps::kTextBytes, true)
                                 .value();
             break;
         }
@@ -625,21 +669,21 @@ class Evaluator {
                 record.cause = AppraisalCause::ConditionUnknown;
               }
               record.detail =
-                  Text::parse("applicability could not be established", options_.limits.max_text_bytes, true)
+                  Text::parse("applicability could not be established", HardCaps::kTextBytes, true)
                       .value();
               break;
             case UnknownPolicy::Refuse:
               record.disposition = RuleDisposition::RefusedByUnknown;
               record.cause = AppraisalCause::RefusedByUnknownPolicy;
               record.detail = Text::parse("refused because applicability could not be established",
-                                          options_.limits.max_text_bytes, true)
+                                          HardCaps::kTextBytes, true)
                                   .value();
               break;
             case UnknownPolicy::Skip:
               record.disposition = RuleDisposition::Skipped;
               record.cause = AppraisalCause::SkippedByUnknownPolicy;
               record.detail = Text::parse("skipped because applicability could not be established",
-                                          options_.limits.max_text_bytes, true)
+                                          HardCaps::kTextBytes, true)
                                   .value();
               break;
           }
@@ -671,7 +715,8 @@ class Evaluator {
       }
       if (record.disposition == RuleDisposition::Matched ||
           record.disposition == RuleDisposition::RefusedByUnknown) {
-        switch (record.effect) {
+        // Whatever the rule would have done, it refused because of what is unknown.
+        switch (record.disposition == RuleDisposition::Matched ? record.effect : Effect::Refuse) {
           case Effect::Refuse:
             artifact.refused_rules.push_back(record.id);
             break;
@@ -705,10 +750,6 @@ class Evaluator {
 
     if (!deciding_band.has_value()) {
       artifact.deciding_priority.reset();
-      if (!artifact.unresolved_requirements.empty()) {
-        artifact.outcome = Outcome::Unknown;
-        return;
-      }
       artifact.outcome =
           source.default_outcome == DefaultOutcome::Refuse ? Outcome::Refuse : Outcome::Unknown;
       return;
@@ -759,7 +800,6 @@ class Evaluator {
         return;
       }
       artifact.outcome = Outcome::Defer;
-      artifact.deciding_priority.reset();
       return;
     }
     if (!allowances.empty()) {
@@ -797,6 +837,7 @@ class Evaluator {
       }
       if (line.size() > options_.limits.max_text_bytes) {
         line.resize(options_.limits.max_text_bytes);
+        artifact.explanation_truncated = true;
       }
       lines.push_back(std::move(line));
     };
@@ -854,6 +895,13 @@ class Evaluator {
       line.append(")");
       append(std::move(line));
     }
+    for (const auto& declared : facts_) {
+      const FactView& view = view_for(declared.first);
+      if (view.authority_conflict) {
+        append("fact '" + declared.first.str() + "' was asserted by authority '" + view.fact->authority.str() +
+               "', which does not own it");
+      }
+    }
     for (const auto& binding : artifact.authorities) {
       std::string line = "authority '";
       line.append(binding.authority.str());
@@ -880,6 +928,9 @@ class Evaluator {
   const InputSet& inputs_;
   const EvaluationOptions& options_;
   const std::map<FactKey, FactType>& facts_;
+  /// Declared owners of each fact, and every fact a bundle of the set requires.
+  std::map<FactKey, std::set<AuthorityId>> owners_;
+  std::set<FactKey> required_;
   std::map<FactKey, FactView> view_cache_;
   std::map<PredicateId, const Condition*> predicate_bodies_;
   std::map<PredicateId, ConditionOutcome> predicate_cache_;

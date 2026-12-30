@@ -41,6 +41,9 @@ struct FactAppraisal {
   /// True when the supplied value's domain disagrees with the policy
   /// declaration.
   bool type_conflict = false;
+  /// True when the fact was asserted by an authority other than the one the
+  /// policy declares as its owner. Such a claim is not an observation.
+  bool authority_conflict = false;
   AppraisalCause cause = AppraisalCause::None;
 };
 

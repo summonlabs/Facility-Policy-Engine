@@ -4,11 +4,13 @@
 // the public headers, links only FacilityPolicyEngine::fpe, and reaches no
 // internal API. Everything it can do, a downstream program can do.
 
+#include <exception>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -85,33 +87,62 @@ struct Arguments {
   std::vector<std::string> positional;
   std::map<std::string, std::string> options;
   std::set<std::string> flags;
+  /// What is wrong with the command line. Nothing is done while it is set.
+  std::string problem;
 };
 
 Arguments parse_arguments(const std::vector<std::string>& tokens, const std::set<std::string>& valued_options,
                           const std::set<std::string>& flag_options) {
   Arguments arguments;
+  const auto refuse = [&arguments](std::string problem) {
+    if (arguments.problem.empty()) {
+      arguments.problem = std::move(problem);
+    }
+  };
   for (std::size_t i = 0; i < tokens.size(); ++i) {
     const std::string& token = tokens[i];
-    if (token.size() >= 2 && token[0] == '-' && token[1] == '-') {
-      const std::string name = token.substr(2);
-      if (valued_options.find(name) != valued_options.end()) {
-        if (i + 1 >= tokens.size()) {
-          arguments.options[name] = std::string();
-          continue;
-        }
-        arguments.options[name] = tokens[++i];
-        continue;
-      }
-      if (flag_options.find(name) != flag_options.end()) {
-        arguments.flags.insert(name);
-        continue;
-      }
+    if (token.size() < 2 || token[0] != '-' || token[1] != '-') {
+      arguments.positional.push_back(token);
+      continue;
+    }
+    const std::string name = token.substr(2);
+    if (flag_options.find(name) != flag_options.end()) {
       arguments.flags.insert(name);
       continue;
     }
-    arguments.positional.push_back(token);
+    if (valued_options.find(name) == valued_options.end()) {
+      refuse("unrecognized option '" + token + "'");
+      continue;
+    }
+    if (i + 1 >= tokens.size() || tokens[i + 1].empty() || tokens[i + 1].rfind("--", 0) == 0) {
+      refuse("option '" + token + "' requires a value");
+      continue;
+    }
+    i += 1;
+    if (!arguments.options.emplace(name, tokens[i]).second) {
+      refuse("option '" + token + "' is given more than once");
+    }
   }
   return arguments;
+}
+
+/// A decimal number and nothing else.
+[[nodiscard]] std::optional<std::uint64_t> parse_number(std::string_view text, std::uint64_t maximum) {
+  std::uint64_t value = 0;
+  if (text.empty()) {
+    return std::nullopt;
+  }
+  for (const char c : text) {
+    if (c < '0' || c > '9') {
+      return std::nullopt;
+    }
+    const auto digit = static_cast<std::uint64_t>(c - '0');
+    if (digit > maximum || value > (maximum - digit) / 10u) {
+      return std::nullopt;
+    }
+    value = (value * 10u) + digit;
+  }
+  return value;
 }
 
 [[nodiscard]] bool has_flag(const Arguments& arguments, std::string_view name) {
@@ -173,20 +204,6 @@ fpe::Result<std::string> read_text_file(const std::filesystem::path& path, std::
     }
   }
   return text;
-}
-
-fpe::Status write_text_file(const std::filesystem::path& path, const std::string& text) {
-  std::ofstream stream(path, std::ios::binary | std::ios::trunc);
-  if (!stream) {
-    return fpe::Status::failure(fpe::ErrorCode::IoFailure,
-                                "cannot open '" + path_to_text(path) + "' for writing");
-  }
-  stream.write(text.data(), static_cast<std::streamsize>(text.size()));
-  stream.flush();
-  if (!stream) {
-    return fpe::Status::failure(fpe::ErrorCode::IoFailure, "writing '" + path_to_text(path) + "' failed");
-  }
-  return fpe::Status::success();
 }
 
 fpe::Result<fpe::JsonValue> read_document(const std::filesystem::path& path, const fpe::Limits& limits) {
@@ -258,6 +275,9 @@ int command_policy(const std::vector<std::string>& tokens) {
 
   if (subcommand == "check" || subcommand == "digest" || subcommand == "canonicalize") {
     const Arguments arguments = parse_arguments(rest, {}, {"json", "canonical"});
+    if (!arguments.problem.empty()) {
+      return report_usage(arguments.problem);
+    }
     if (arguments.positional.size() != 1) {
       return report_usage("policy " + subcommand + " takes exactly one document");
     }
@@ -301,6 +321,9 @@ int command_policy(const std::vector<std::string>& tokens) {
 
   if (subcommand == "compile") {
     const Arguments arguments = parse_arguments(rest, {"root"}, {"json"});
+    if (!arguments.problem.empty()) {
+      return report_usage(arguments.problem);
+    }
     auto root = option_value(arguments, "root");
     if (!root.has_value()) {
       return report_usage("policy compile requires --root <bundle-id>");
@@ -355,6 +378,9 @@ int command_store(const std::vector<std::string>& tokens) {
 
   if (subcommand == "create") {
     const Arguments arguments = parse_arguments(rest, {}, {"json"});
+    if (!arguments.problem.empty()) {
+      return report_usage(arguments.problem);
+    }
     if (arguments.positional.size() != 1) {
       return report_usage("store create takes exactly one directory");
     }
@@ -368,6 +394,9 @@ int command_store(const std::vector<std::string>& tokens) {
 
   if (subcommand == "publish") {
     const Arguments arguments = parse_arguments(rest, {"root"}, {"json"});
+    if (!arguments.problem.empty()) {
+      return report_usage(arguments.problem);
+    }
     auto root = option_value(arguments, "root");
     if (!root.has_value()) {
       return report_usage("store publish requires --root <bundle-id>");
@@ -405,6 +434,9 @@ int command_store(const std::vector<std::string>& tokens) {
 
   if (subcommand == "show") {
     const Arguments arguments = parse_arguments(rest, {"anchor"}, {"json"});
+    if (!arguments.problem.empty()) {
+      return report_usage(arguments.problem);
+    }
     if (arguments.positional.size() != 1) {
       return report_usage("store show takes exactly one directory");
     }
@@ -433,7 +465,7 @@ int command_store(const std::vector<std::string>& tokens) {
         std::cout << "policy bundle    " << policy.value()->id().str() << " revision "
                   << policy.value()->revision().raw() << " digest " << policy.value()->digest().to_hex() << "\n";
       }
-    } else {
+    } else if (!has_flag(arguments, "json")) {
       std::cout << "policy           none published\n";
     }
     return kExitSuccess;
@@ -441,6 +473,9 @@ int command_store(const std::vector<std::string>& tokens) {
 
   if (subcommand == "verify") {
     const Arguments arguments = parse_arguments(rest, {"history", "anchor"}, {"json"});
+    if (!arguments.problem.empty()) {
+      return report_usage(arguments.problem);
+    }
     if (arguments.positional.size() != 1) {
       return report_usage("store verify takes exactly one directory");
     }
@@ -459,12 +494,11 @@ int command_store(const std::vector<std::string>& tokens) {
     }
     std::uint32_t depth = 1000000;
     if (auto history = option_value(arguments, "history")) {
-      try {
-        const unsigned long parsed = std::stoul(history.value());
-        depth = static_cast<std::uint32_t>(parsed);
-      } catch (const std::exception&) {
+      const auto parsed = parse_number(history.value(), std::numeric_limits<std::uint32_t>::max());
+      if (!parsed.has_value()) {
         return report_usage("--history must be a non-negative integer");
       }
+      depth = static_cast<std::uint32_t>(parsed.value());
     }
     std::vector<fpe::GenerationInfo> history;
     if (auto verified = reader.value().verify_history(depth, history); !verified.ok()) {
@@ -500,14 +534,16 @@ int command_store(const std::vector<std::string>& tokens) {
 
   if (subcommand == "recover" || subcommand == "floor") {
     const Arguments arguments = parse_arguments(rest, {"generation"}, {"json"});
+    if (!arguments.problem.empty()) {
+      return report_usage(arguments.problem);
+    }
     auto generation_text = option_value(arguments, "generation");
     if (!generation_text.has_value()) {
       return report_usage("store " + subcommand + " requires --generation <n>");
     }
-    std::uint64_t generation_value = 0;
-    try {
-      generation_value = std::stoull(generation_text.value());
-    } catch (const std::exception&) {
+    const auto generation_value =
+        parse_number(generation_text.value(), std::numeric_limits<std::uint64_t>::max());
+    if (!generation_value.has_value()) {
       return report_usage("--generation must be a non-negative integer");
     }
     if (arguments.positional.size() != 1) {
@@ -517,7 +553,7 @@ int command_store(const std::vector<std::string>& tokens) {
     if (!writer) {
       return report_failure("store " + subcommand, writer.status());
     }
-    const fpe::Generation generation = fpe::Generation::from_raw(generation_value);
+    const fpe::Generation generation = fpe::Generation::from_raw(generation_value.value());
     const fpe::Status status = subcommand == "recover" ? writer.value().recover_to(generation)
                                                        : writer.value().raise_floor(generation);
     if (!status.ok()) {
@@ -530,6 +566,9 @@ int command_store(const std::vector<std::string>& tokens) {
 
   if (subcommand == "anchor") {
     const Arguments arguments = parse_arguments(rest, {"out"}, {"json"});
+    if (!arguments.problem.empty()) {
+      return report_usage(arguments.problem);
+    }
     auto out = option_value(arguments, "out");
     if (!out.has_value()) {
       return report_usage("store anchor requires --out <file>");
@@ -571,12 +610,14 @@ fpe::Result<fpe::EvaluationOptions> evaluation_options(const Arguments& argument
   options.limits = limits;
   options.include_explanation = !has_flag(arguments, "no-explanation");
   if (auto as_of = option_value(arguments, "as-of")) {
-    try {
-      const long long value = std::stoll(as_of.value());
-      options.as_of = fpe::TimestampNanos::from_unix_nanos(static_cast<std::int64_t>(value));
-    } catch (const std::exception&) {
+    const bool negative = as_of.value().front() == '-';
+    const auto magnitude = parse_number(std::string_view(as_of.value()).substr(negative ? 1 : 0),
+                                        static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()));
+    if (!magnitude.has_value()) {
       return fpe::Status::failure(fpe::ErrorCode::OutOfRange, "--as-of must be a signed 64-bit nanosecond value");
     }
+    const auto value = static_cast<std::int64_t>(magnitude.value());
+    options.as_of = fpe::TimestampNanos::from_unix_nanos(negative ? -value : value);
   }
   return options;
 }
@@ -610,6 +651,9 @@ int command_eval(const std::vector<std::string>& tokens, bool appraise_only) {
   const fpe::Limits limits = fpe::Limits::defaults();
   const Arguments arguments =
       parse_arguments(tokens, {"input", "as-of"}, {"json", "no-explanation"});
+  if (!arguments.problem.empty()) {
+    return report_usage(arguments.problem);
+  }
   auto input_path = option_value(arguments, "input");
   if (!input_path.has_value()) {
     return report_usage(std::string(appraise_only ? "appraise" : "eval") + " requires --input <facts.json>");
@@ -630,12 +674,6 @@ int command_eval(const std::vector<std::string>& tokens, bool appraise_only) {
   if (!options) {
     return report_failure(appraise_only ? "appraise" : "eval", options.status());
   }
-  auto policy = runtime.value().has_policy() ? fpe::Result<const fpe::CanonicalBundle*>(
-                                                   nullptr)
-                                             : fpe::Result<const fpe::CanonicalBundle*>(
-                                                   fpe::Status::failure(fpe::ErrorCode::StoreEmpty,
-                                                                        "the store has no published policy"));
-  (void)policy;
   if (!runtime.value().has_policy()) {
     return report_failure(appraise_only ? "appraise" : "eval",
                           fpe::Status::failure(fpe::ErrorCode::StoreEmpty,
@@ -665,6 +703,9 @@ int command_eval(const std::vector<std::string>& tokens, bool appraise_only) {
         item.emplace("state", fpe::JsonValue::string(std::string(fpe::fact_state_name(appraisal.state))));
         item.emplace("freshness", fpe::JsonValue::string(std::string(fpe::freshness_name(appraisal.freshness))));
         item.emplace("type_conflict", fpe::JsonValue::boolean(appraisal.type_conflict));
+        if (appraisal.authority_conflict) {
+          item.emplace("authority_conflict", fpe::JsonValue::boolean(true));
+        }
         item.emplace("cause", fpe::JsonValue::string(std::string(fpe::appraisal_cause_name(appraisal.cause))));
         items.push_back(fpe::JsonValue::object(std::move(item)));
       }
@@ -675,7 +716,8 @@ int command_eval(const std::vector<std::string>& tokens, bool appraise_only) {
                   << (appraisal.supplied ? " supplied" : " not-supplied") << " state "
                   << fpe::fact_state_name(appraisal.state) << " freshness "
                   << fpe::freshness_name(appraisal.freshness)
-                  << (appraisal.type_conflict ? " type-conflict" : "") << " cause "
+                  << (appraisal.type_conflict ? " type-conflict" : "")
+                  << (appraisal.authority_conflict ? " authority-conflict" : "") << " cause "
                   << fpe::appraisal_cause_name(appraisal.cause) << "\n";
       }
     }
@@ -705,6 +747,9 @@ int command_decision(const std::vector<std::string>& tokens) {
   const fpe::Limits limits = fpe::Limits::defaults();
   const std::vector<std::string> rest(tokens.begin() + 1, tokens.end());
   const Arguments arguments = parse_arguments(rest, {"store"}, {"json"});
+  if (!arguments.problem.empty()) {
+    return report_usage(arguments.problem);
+  }
   if (arguments.positional.size() != 1) {
     return report_usage("decision verify takes exactly one artifact document");
   }
@@ -766,6 +811,9 @@ int command_decision(const std::vector<std::string>& tokens) {
 /// makes an installed artifact self-verifying.
 int command_selftest(const std::vector<std::string>& tokens) {
   const Arguments arguments = parse_arguments(tokens, {}, {"json"});
+  if (!arguments.problem.empty()) {
+    return report_usage(arguments.problem);
+  }
   const fpe::Limits limits = fpe::Limits::defaults();
   std::vector<std::pair<std::string, bool>> results;
 
@@ -913,15 +961,6 @@ int run(const std::vector<std::string>& arguments) {
   return report_usage("unrecognized command '" + command + "'");
 }
 
-std::vector<std::string> to_utf8_arguments(int argc, const char* const* argv) {
-  std::vector<std::string> arguments;
-  arguments.reserve(static_cast<std::size_t>(argc > 1 ? argc - 1 : 0));
-  for (int i = 1; i < argc; ++i) {
-    arguments.emplace_back(argv[i]);
-  }
-  return arguments;
-}
-
 #ifdef _WIN32
 std::vector<std::string> to_utf8_arguments(int argc, const wchar_t* const* argv) {
   std::vector<std::string> arguments;
@@ -932,12 +971,39 @@ std::vector<std::string> to_utf8_arguments(int argc, const wchar_t* const* argv)
   }
   return arguments;
 }
+#else
+std::vector<std::string> to_utf8_arguments(int argc, const char* const* argv) {
+  std::vector<std::string> arguments;
+  arguments.reserve(static_cast<std::size_t>(argc > 1 ? argc - 1 : 0));
+  for (int i = 1; i < argc; ++i) {
+    arguments.emplace_back(argv[i]);
+  }
+  return arguments;
+}
 #endif
+
+/// Runs the command. An answer that did not reach its reader is a failure,
+/// whatever the decision was.
+template <class Character>
+int guarded_run(int argc, Character** argv) {
+  try {
+    const int code = run(to_utf8_arguments(argc, argv));
+    std::cout.flush();
+    if (!std::cout) {
+      std::cerr << "fpe: the answer could not be written\n";
+      return kExitFailure;
+    }
+    return code;
+  } catch (const std::exception& error) {
+    std::cerr << "fpe: " << error.what() << "\n";
+    return kExitFailure;
+  }
+}
 
 }  // namespace
 
 #ifdef _WIN32
-int wmain(int argc, wchar_t** argv) { return run(to_utf8_arguments(argc, argv)); }
+int wmain(int argc, wchar_t** argv) { return guarded_run(argc, argv); }
 #else
-int main(int argc, char** argv) { return run(to_utf8_arguments(argc, argv)); }
+int main(int argc, char** argv) { return guarded_run(argc, argv); }
 #endif

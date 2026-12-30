@@ -11,6 +11,7 @@
 
 #include <windows.h>
 
+#include <atomic>
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -266,9 +267,14 @@ Status list_directory(const std::filesystem::path& path, std::vector<std::string
     return Status::failure(ErrorCode::IoFailure,
                            "listing '" + path_text(path) + "' failed: " + error.message());
   }
-  for (const auto& entry : iterator) {
-    const std::string name = entry.path().filename().string();
-    names.push_back(name);
+  for (const std::filesystem::directory_iterator end; iterator != end;) {
+    const auto& entry = *iterator;
+    names.push_back(path_text(entry.path().filename()));
+    iterator.increment(error);
+    if (error) {
+      return Status::failure(ErrorCode::IoFailure,
+                             "listing '" + path_text(path) + "' failed: " + error.message());
+    }
   }
   std::sort(names.begin(), names.end());
   return Status::success();
@@ -306,7 +312,7 @@ Status validate_path(const std::filesystem::path& path, std::size_t max_utf8_byt
     }
   }
   for (const auto& component : path) {
-    const std::string text = component.string();
+    const std::string text = path_text(component);
     if (text.empty()) {
       continue;
     }
@@ -319,13 +325,22 @@ Status validate_path(const std::filesystem::path& path, std::size_t max_utf8_byt
 }
 
 std::string path_text(const std::filesystem::path& path) {
-  const std::u8string utf8 = path.u8string();
-  return std::string(reinterpret_cast<const char*>(utf8.data()), utf8.size());
+  // Not u8string(): it throws on a name that is not valid UTF-16, which a file
+  // system holds without complaint.
+  const std::wstring& native = path.native();
+  if (native.empty()) {
+    return std::string();
+  }
+  const int length = static_cast<int>(native.size());
+  const int needed = ::WideCharToMultiByte(CP_UTF8, 0, native.data(), length, nullptr, 0, nullptr, nullptr);
+  std::string text(static_cast<std::size_t>(needed), '\0');
+  ::WideCharToMultiByte(CP_UTF8, 0, native.data(), length, text.data(), needed, nullptr, nullptr);
+  return text;
 }
 
 std::filesystem::path temporary_sibling(const std::filesystem::path& target, std::string_view tag) {
-  static std::uint64_t counter = 0;
-  counter += 1;
+  static std::atomic<std::uint64_t> sequence{0};
+  const std::uint64_t counter = sequence.fetch_add(1) + 1;
   std::filesystem::path candidate = target;
   candidate += ".tmp-";
   candidate += std::string(tag);

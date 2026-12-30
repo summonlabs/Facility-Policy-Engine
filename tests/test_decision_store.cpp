@@ -1,4 +1,5 @@
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -427,6 +428,7 @@ FPE_TEST(store_anchor_detects_a_whole_directory_rollback) {
   const std::string manifest_bytes = read_binary(manifest_of(directory.value().path()));
   std::error_code error;
   std::filesystem::remove(manifest_of(directory.value().path()), error);
+  std::filesystem::remove_all(directory.value().path() / "gen", error);
   FPE_REQUIRE(fpe::create_store(directory.value().path(), Limits::defaults()).has_value());
   (void)manifest_bytes;
 
